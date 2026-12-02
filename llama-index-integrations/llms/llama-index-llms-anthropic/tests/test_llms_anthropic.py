@@ -6,6 +6,19 @@ from typing import List
 import pytest
 from pathlib import Path
 from pydantic import BaseModel
+from anthropic.types import (
+    RawContentBlockDeltaEvent,
+    RawContentBlockStartEvent,
+    RawContentBlockStopEvent,
+    RawMessageDeltaEvent,
+    RawMessageStartEvent,
+    RawMessageStopEvent,
+    TextDelta,
+)
+from anthropic.types import TextBlock as AnthropicTextBlock
+from anthropic.types.message import Message as AnthropicMessage
+from anthropic.types.usage import Usage as AnthropicUsage
+from anthropic.types.raw_message_delta_event import Delta, MessageDeltaUsage
 from llama_index.core.prompts import PromptTemplate
 from llama_index.core.base.llms.base import BaseLLM
 from llama_index.core.base.llms.types import (
@@ -23,6 +36,40 @@ from llama_index.core.tools import FunctionTool
 from llama_index.llms.anthropic import Anthropic
 from llama_index.llms.anthropic.base import AnthropicChatResponse
 from llama_index.llms.anthropic.utils import messages_to_anthropic_messages
+
+
+def _build_raw_stream_events():
+    """Build a sequence of real Anthropic SDK stream events for mocking."""
+    message = AnthropicMessage(
+        id="msg_test",
+        content=[],
+        model="claude-3-5-sonnet-latest",
+        role="assistant",
+        stop_reason=None,
+        stop_sequence=None,
+        type="message",
+        usage=AnthropicUsage(input_tokens=10, output_tokens=1),
+    )
+    return [
+        RawMessageStartEvent(type="message_start", message=message),
+        RawContentBlockStartEvent(
+            type="content_block_start",
+            index=0,
+            content_block=AnthropicTextBlock(type="text", text=""),
+        ),
+        RawContentBlockDeltaEvent(
+            type="content_block_delta",
+            index=0,
+            delta=TextDelta(type="text_delta", text="Hello"),
+        ),
+        RawContentBlockStopEvent(type="content_block_stop", index=0),
+        RawMessageDeltaEvent(
+            type="message_delta",
+            delta=Delta(stop_reason="end_turn", stop_sequence=None),
+            usage=MessageDeltaUsage(output_tokens=5, input_tokens=10),
+        ),
+        RawMessageStopEvent(type="message_stop"),
+    ]
 
 
 def test_text_inference_embedding_class():
@@ -648,10 +695,6 @@ def test_prepare_chat_with_tools_caching_unsupported_model(caplog):
     assert "claude-2.1" in caplog.text
 
 
-@pytest.mark.skipif(
-    os.getenv("ANTHROPIC_API_KEY") is None,
-    reason="Anthropic API key not available to test streaming metadata",
-)
 def test_stream_chat_usage_and_stop_reason():
     """
     Test that streaming captures usage metadata and stop_reason from RawMessageDeltaEvent.
@@ -662,6 +705,10 @@ def test_stream_chat_usage_and_stop_reason():
     - stop_reason (e.g., 'end_turn', 'max_tokens') to understand why streaming stopped
     """
     llm = Anthropic(model="claude-3-5-sonnet-latest")
+    mock_client = MagicMock()
+    mock_client.messages.create.return_value = iter(_build_raw_stream_events())
+    llm._client = mock_client
+
     messages = [
         ChatMessage(role="user", content="Say hello in 3 words"),
     ]
@@ -695,14 +742,8 @@ def test_stream_chat_usage_and_stop_reason():
     )
     # Typical stop reasons: "end_turn", "max_tokens", "stop_sequence", "tool_use"
     assert isinstance(stop_reason, str)
-    print(f"Stop reason: {stop_reason}")
-    print(f"Usage: {usage}")
 
 
-@pytest.mark.skipif(
-    os.getenv("ANTHROPIC_API_KEY") is None,
-    reason="Anthropic API key not available to test async streaming metadata",
-)
 @pytest.mark.asyncio
 async def test_astream_chat_usage_and_stop_reason():
     """
@@ -711,6 +752,28 @@ async def test_astream_chat_usage_and_stop_reason():
     Async version of the streaming metadata test for issue #20194.
     """
     llm = Anthropic(model="claude-3-5-sonnet-latest")
+
+    class _AsyncEventIterator:
+        def __init__(self, events):
+            self._events = iter(events)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._events)
+            except StopIteration:
+                raise StopAsyncIteration
+
+    mock_aclient = MagicMock()
+
+    async def _create(*args, **kwargs):
+        return _AsyncEventIterator(_build_raw_stream_events())
+
+    mock_aclient.messages.create = _create
+    llm._aclient = mock_aclient
+
     messages = [
         ChatMessage(role="user", content="Count to 5"),
     ]
@@ -738,5 +801,3 @@ async def test_astream_chat_usage_and_stop_reason():
     stop_reason = last_chunk.message.additional_kwargs.get("stop_reason")
     assert stop_reason is not None, "stop_reason should be captured in async streaming"
     assert isinstance(stop_reason, str)
-    print(f"Async - Stop reason: {stop_reason}")
-    print(f"Async - Usage: {usage}")
